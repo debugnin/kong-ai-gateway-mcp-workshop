@@ -1,0 +1,102 @@
+# Flow 5: `upstream-server` mode, aggregated by a `listener` alongside a
+# `conversion-only` REST wrapper.
+#
+# `legacy-upstream` registers the REAL legacy-mcp-server into an
+# aggregation pool: it dynamically fetches and caches that server's tool
+# list, but — unlike passthrough-listener — does not serve traffic itself.
+#
+# `catalog-tools-2` is a conversion-only wrapper around catalog-api (same
+# pattern as Flow 2/3, duplicated under a new name so Flow 2's resources
+# are untouched).
+#
+# `all-tools-mcp` is the listener that aggregates both: one tools/list
+# call against /all-tools returns tools from a real MCP server AND a
+# converted REST API side by side.
+#
+# Apply with:
+#   kongctl apply -f kongctl/04-upstream-server-aggregation.yaml --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-5-upstream-aggregation.sh
+
+ai_gateway_mcp_servers:
+  # --- upstream-server: a REAL MCP server registered for aggregation -----
+  - ref: legacy-upstream
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: legacy-upstream
+    display_name: "Legacy MCP server (upstream-server)"
+    type: upstream-server
+    enabled: true
+    policies: []
+    config:
+      url: http://legacy-mcp-server:4003/mcp
+      tools_cache_ttl_seconds: 60
+      # upstream-server never accepts incoming MCP traffic itself (a
+      # listener polls it for tools/list and routes tool calls directly
+      # to config.url) but Konnect's schema still requires a config.route
+      # with at least one matcher set. This path is never actually hit.
+      route:
+        paths:
+          - /all-tools/legacy-src-unused
+        strip_path: true
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+
+  # --- conversion-only: wraps catalog-api again, for this aggregation ----
+  - ref: catalog-tools-2
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: catalog-tools-2
+    display_name: "Catalog tools v2 (conversion-only)"
+    type: conversion-only
+    enabled: true
+    policies: []
+    config:
+      url: http://catalog-api:4001
+      route:
+        paths:
+          - /all-tools/catalog-src
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+    tools:
+      - name: list-products
+        description: List all products in the catalog, optionally filtered by category.
+        method: GET
+        path: /all-tools/catalog-src/products
+        parameters:
+          - name: category
+            in: query
+            required: false
+            schema:
+              type: string
+
+  # --- listener: aggregates the real MCP server + the converted REST API -
+  - ref: all-tools-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: all-tools-mcp
+    display_name: "All tools (upstream-server + conversion-only)"
+    type: listener
+    enabled: true
+    policies: []
+    sources:
+      - legacy-upstream
+      - catalog-tools-2
+    access:
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      route:
+        paths:
+          - /all-tools
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000

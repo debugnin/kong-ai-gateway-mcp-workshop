@@ -1,0 +1,60 @@
+# Flow 1: `conversion-listener` mode.
+#
+# Converts catalog-api's REST endpoints into MCP tools AND accepts incoming
+# MCP requests on the same Route — one entity does both tool generation
+# and serving. This is the simplest possible "wrap my REST API as MCP" case.
+#
+# Apply with:
+#   kongctl apply -f kongctl/01-conversion-listener.yaml --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-1-conversion-listener.sh
+
+ai_gateway_mcp_servers:
+  - ref: catalog-direct-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: catalog-direct-mcp
+    display_name: "Catalog API (direct MCP)"
+    type: conversion-listener
+    enabled: true
+    policies: []
+    access:
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      url: http://catalog-api:4001
+      route:
+        paths:
+          - /catalog
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+    tools:
+      - name: list-products
+        description: List all products in the catalog, optionally filtered by category.
+        method: GET
+        path: /products
+        parameters:
+          - name: category
+            in: query
+            required: false
+            schema:
+              type: string
+            description: Filter by category, e.g. "software" or "tooling"
+
+      - name: get-product-by-id
+        description: Get a single product by its numeric ID.
+        method: GET
+        path: /products/{id}
+        parameters:
+          - name: id
+            in: path
+            required: true
+            schema:
+              type: integer
+            description: The product ID

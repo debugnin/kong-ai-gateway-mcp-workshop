@@ -1,0 +1,41 @@
+# Flow 4: `passthrough-listener` mode.
+#
+# No tool conversion happens here. Kong terminates the MCP Streamable HTTP
+# connection on /legacy, and forwards every initialize / tools/list /
+# tools/call request verbatim to legacy-mcp-server (a real, independent MCP
+# server). Kong adds authentication, rate limiting, and MCP observability
+# metrics without the upstream server knowing Kong is involved.
+#
+# Apply with:
+#   kongctl apply -f kongctl/03-passthrough-listener.yaml --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-4-passthrough.sh
+
+ai_gateway_mcp_servers:
+  - ref: legacy-passthrough-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: legacy-passthrough-mcp
+    display_name: "Legacy MCP server (passthrough)"
+    type: passthrough-listener
+    enabled: true
+    policies: []
+    access:
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      url: http://legacy-mcp-server:4003/mcp
+      # strip_path: true so the /legacy route prefix is removed before
+      # forwarding — otherwise Kong appends the full /legacy request path
+      # onto config.url's own /mcp path, producing /mcp/legacy upstream.
+      route:
+        paths:
+          - /legacy
+        strip_path: true
+      logging:
+        payloads: false
+      server:
+        timeout: 60000

@@ -1,0 +1,22 @@
+{
+  "realm": "mcp-workshop",
+  "enabled": true,
+  "sslRequired": "none",
+  "clients": [
+    {
+      "clientId": "ai-gateway-upstream-client",
+      "name": "Kong AI Gateway (upstream client credentials)",
+      "description": "Confidential client Kong AI Gateway's request-callout AI Policy uses to authenticate itself to secure-catalog-api, via the client_credentials grant. Kong is the only party that ever holds this secret.",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "ai-gateway-upstream-demo-secret",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "authorizationServicesEnabled": false
+    }
+  ]
+}

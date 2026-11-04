@@ -1,0 +1,128 @@
+# Flows 2 + 3: `conversion-only` tool specs, aggregated by a `listener`.
+#
+# `catalog-tools` and `orders-tools` are conversion-only AI MCP Servers:
+# they define tools from a REST API, but have NO config.server block and
+# accept no MCP traffic themselves.
+#
+# `unified-mcp` is a `listener` AI MCP Server. Its `sources` field names
+# the conversion-only servers by their immutable `name`, and it merges
+# every tool they define into one MCP endpoint at /unified.
+#
+# Apply with:
+#   kongctl apply -f kongctl/02-conversion-only-aggregated.yaml --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-3-aggregation.sh
+
+ai_gateway_mcp_servers:
+  # --- conversion-only #1: wraps catalog-api -----------------------------
+  - ref: catalog-tools
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: catalog-tools
+    display_name: "Catalog tools (conversion-only)"
+    type: conversion-only
+    enabled: true
+    policies: []
+    config:
+      url: http://catalog-api:4001
+      route:
+        paths:
+          - /unified/catalog-src
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+    tools:
+      - name: list-products
+        description: List all products in the catalog, optionally filtered by category.
+        method: GET
+        path: /unified/catalog-src/products
+        parameters:
+          - name: category
+            in: query
+            required: false
+            schema:
+              type: string
+            description: Filter by category
+
+      - name: get-product-by-id
+        description: Get a single product by its numeric ID.
+        method: GET
+        path: /unified/catalog-src/products/{id}
+        parameters:
+          - name: id
+            in: path
+            required: true
+            schema:
+              type: integer
+
+  # --- conversion-only #2: wraps orders-api ------------------------------
+  - ref: orders-tools
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: orders-tools
+    display_name: "Orders tools (conversion-only)"
+    type: conversion-only
+    enabled: true
+    policies: []
+    config:
+      url: http://orders-api:4002
+      route:
+        paths:
+          - /unified/orders-src
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+    tools:
+      - name: list-orders
+        description: List all orders, optionally filtered by status.
+        method: GET
+        path: /unified/orders-src/orders
+        parameters:
+          - name: status
+            in: query
+            required: false
+            schema:
+              type: string
+              enum: [processing, shipped, cancelled]
+            description: Filter by order status
+
+      - name: get-order-by-id
+        description: Get a single order by its ID.
+        method: GET
+        path: /unified/orders-src/orders/{id}
+        parameters:
+          - name: id
+            in: path
+            required: true
+            schema:
+              type: string
+
+  # --- listener: aggregates both of the above into one MCP endpoint -----
+  - ref: unified-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: unified-mcp
+    display_name: "Unified catalog + orders MCP"
+    type: listener
+    enabled: true
+    policies: []
+    sources:
+      - catalog-tools
+      - orders-tools
+    access:
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      route:
+        paths:
+          - /unified
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000

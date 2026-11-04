@@ -1,0 +1,129 @@
+# Flow 9: `request-callout` AI Policy — OAuth2 client credentials via Kong
+# Identity, injected into every forwarded `tools/call` on a
+# `passthrough-listener`.
+#
+# This is the WORKING fix for the gap documented in
+# kongctl/06-upstream-auth-passthrough.yaml (Flow 7): `config.upstream.auth`
+# only supports AWS SigV4, not OAuth2 client credentials, so Flow 7's
+# forwarded tool calls always 401. Flow 8's `config.server.tools_list_auth`
+# only covers the one-time `tools/list` discovery call on an
+# `upstream-server` — neither setting authenticates a passthrough-listener's
+# forwarded `tools/call` traffic with OAuth2.
+#
+# The Request Callout AI Policy (type: request-callout) closes that gap. It
+# attaches to an AI MCP Server via `policies` and runs on every proxied
+# request, before the tool call reaches the upstream:
+#
+#   1. The `identity_token` callout POSTs a client_credentials grant to
+#      Kong Identity's token endpoint, using `by_lua` to build the
+#      `application/x-www-form-urlencoded` body (ngx.encode_args) — the
+#      Request Callout plugin's `request.body.custom` field only supports
+#      JSON bodies, and OAuth2 token endpoints require form-urlencoded
+#      (RFC 6749 §4.4.2), so by_lua is the documented way to send one.
+#   2. `client_id` / `client_secret` / `audience` are pulled with
+#      `kong.vault.get("{vault://env/...}")` against the local Data Plane
+#      container's own environment (Kong's built-in `env` vault backend —
+#      no Vault entity needs provisioning). This also means the secret
+#      never gets written into the policy config pushed to Konnect's
+#      control plane; only the Data Plane container holds it, read at
+#      request time. The Data Plane already has IDENTITY_CLIENT_ID /
+#      IDENTITY_CLIENT_SECRET / IDENTITY_AUDIENCE from .env via
+#      docker-compose.yml's `env_file: .env` on kong-data-plane.
+#   3. `config.cache` caches the callout response (the token) in memory for
+#      250s — just under the 300s access_token_duration set by
+#      scripts/03-setup-kong-identity.sh — so Kong doesn't request a new
+#      token on every single tool call.
+#   4. `config.upstream.headers.custom.Authorization` reads the cached
+#      response body's `access_token` field (standard OAuth2 token
+#      response shape, RFC 6749 §5.1) and attaches it as a Bearer token to
+#      the request Kong forwards to secure-legacy-mcp-server.
+#
+# Requires Kong Identity (scripts/03-setup-kong-identity.sh) to have run
+# first — same prerequisite as Flows 7 and 8.
+#
+# Apply with:
+#   source .env
+#   kongctl apply -f kongctl/08-request-callout-upstream-auth.yaml --base-dir . --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-9-request-callout-upstream-auth.sh
+
+ai_gateway_policies:
+  - ref: upstream-oauth2-callout
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: upstream-oauth2-callout
+    display_name: "Upstream OAuth2 via Request Callout"
+    type: request-callout
+    enabled: true
+    global: false
+    config:
+      callouts:
+        - name: identity_token
+          request:
+            url: !env IDENTITY_TOKEN_ENDPOINT
+            method: POST
+            headers:
+              custom:
+                Content-Type: application/x-www-form-urlencoded
+            # request.body.custom only supports JSON bodies; OAuth2 token
+            # endpoints require application/x-www-form-urlencoded, so the
+            # form-encoded body is built in Lua instead (the documented
+            # pattern for this exact case). Secrets are read from the Data
+            # Plane container's own environment via the built-in `env`
+            # vault backend — they never appear in this YAML or in the
+            # policy config pushed to Konnect.
+            by_lua: >-
+              kong.ctx.shared.callouts["identity_token"].request.params.body
+              = ngx.encode_args({grant_type="client_credentials",
+              client_id=kong.vault.get("{vault://env/IDENTITY_CLIENT_ID}"),
+              client_secret=kong.vault.get("{vault://env/IDENTITY_CLIENT_SECRET}"),
+              audience=kong.vault.get("{vault://env/IDENTITY_AUDIENCE}")})
+          response:
+            body:
+              store: true
+              decode: true
+      cache:
+        strategy: memory
+        cache_ttl: 250
+      upstream:
+        headers:
+          custom:
+            Authorization: "Bearer $(callouts.identity_token.response.body.access_token)"
+
+ai_gateway_mcp_servers:
+  - ref: secure-legacy-callout-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: secure-legacy-callout-mcp
+    display_name: "Secure legacy MCP server (passthrough, OAuth2 via request-callout)"
+    type: passthrough-listener
+    enabled: true
+    policies:
+      - !ref upstream-oauth2-callout#name
+    access:
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      url: http://secure-legacy-mcp-server:4004/mcp
+      # strip_path: true so the route prefix is removed before forwarding
+      # — same reasoning as Flow 4/7.
+      #
+      # Route path deliberately does NOT start with /secure-legacy: Kong's
+      # router treats plain (non-regex) paths as literal prefixes with no
+      # enforced path-segment boundary, so /secure-legacy (Flow 7's route)
+      # also matches /secure-legacy-callout. In testing, the Flow 7 route
+      # won that match, stripped only "/secure-legacy", and forwarded the
+      # dangling "-callout" remainder onto the upstream's own /mcp path —
+      # producing a literal "Cannot POST /mcp/-callout" from the backend.
+      # Pick a path with no shared prefix with any existing route instead
+      # of trying to out-prioritize it.
+      route:
+        paths:
+          - /oauth-callout-upstream
+        strip_path: true
+      logging:
+        payloads: false
+      server:
+        timeout: 60000

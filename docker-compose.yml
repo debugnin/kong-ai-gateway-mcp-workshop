@@ -1,0 +1,210 @@
+name: kong-ai-gateway-mcp-workshop
+
+networks:
+  mcp-workshop:
+    driver: bridge
+
+services:
+  # ---------------------------------------------------------------------
+  # Mock backend #1: a plain REST API representing "your" product catalog.
+  # Target of Flow 1 (conversion-listener) and Flow 2/3/5 (conversion-only).
+  # ---------------------------------------------------------------------
+  catalog-api:
+    build: ./backends/catalog-api
+    container_name: catalog-api
+    networks: [mcp-workshop]
+    ports:
+      - "4001:4001"
+    environment:
+      - PORT=4001
+
+  # ---------------------------------------------------------------------
+  # Mock backend #2: a plain REST API representing "your" orders service.
+  # Target of Flow 3 (conversion-only) and Flow 6 (ACLs).
+  # ---------------------------------------------------------------------
+  orders-api:
+    build: ./backends/orders-api
+    container_name: orders-api
+    networks: [mcp-workshop]
+    ports:
+      - "4002:4002"
+    environment:
+      - PORT=4002
+
+  # ---------------------------------------------------------------------
+  # Mock backend #3: a REAL MCP server (official SDK, Streamable HTTP).
+  # Represents a third-party / vendor MCP server you don't own.
+  # Target of Flow 4 (passthrough-listener) and Flow 5 (upstream-server).
+  # ---------------------------------------------------------------------
+  legacy-mcp-server:
+    build: ./backends/legacy-mcp-server
+    container_name: legacy-mcp-server
+    networks: [mcp-workshop]
+    ports:
+      - "4003:4003"
+    environment:
+      - PORT=4003
+
+  # ---------------------------------------------------------------------
+  # Mock backend #4: the SAME kind of MCP server as legacy-mcp-server, but
+  # this one requires a valid OAuth2 client-credentials bearer token on
+  # every request. Represents a real, security-conscious upstream MCP
+  # server. Target of Flow 7 (config.upstream.auth) and Flow 8
+  # (config.server.tools_list_auth).
+  #
+  # ISSUER_URL / AUDIENCE are written to .env by
+  # scripts/03-setup-kong-identity.sh once the Kong Identity auth server
+  # exists. Until then this container runs with AUTH_REQUIRED=true but no
+  # issuer configured, so any non-empty bearer token is accepted (useful
+  # for a first smoke test, not for the real demo).
+  # ---------------------------------------------------------------------
+  secure-legacy-mcp-server:
+    build: ./backends/secure-legacy-mcp-server
+    container_name: secure-legacy-mcp-server
+    networks: [mcp-workshop]
+    ports:
+      - "4004:4004"
+    env_file:
+      - .env
+    environment:
+      - PORT=4004
+      - AUTH_REQUIRED=true
+      - ISSUER_URL=${ISSUER_URL:-}
+      - AUDIENCE=${IDENTITY_AUDIENCE:-}
+
+  # ---------------------------------------------------------------------
+  # Internal IdP for Flow 10 (dual-IdP conversion-mode MCP): Keycloak.
+  # Issues the OAuth2 client-credentials token Kong's request-callout AI
+  # Policy uses to authenticate ITSELF to secure-catalog-api. This is the
+  # upstream/outbound side of Flow 10 — separate from Kong Identity, which
+  # authenticates the MCP CLIENT calling Kong (inbound side).
+  #
+  # KC_HOSTNAME is pinned to a fixed URL (Keycloak "hostname v2" mode,
+  # available since Keycloak 22) so every issued token's `iss` claim is
+  # always http://keycloak:8080/realms/mcp-workshop, regardless of whether
+  # the token request came from kong-data-plane over the Docker network or
+  # from a host-side script hitting the published port. Without this, the
+  # issuer would vary by caller and Kong's `openid-connect` auth strategy /
+  # jose issuer check in secure-catalog-api would fail depending on which
+  # path a token was minted through.
+  #
+  # Realm + confidential client (ai-gateway-upstream-client) are declared
+  # in keycloak/realm-export.json and imported at startup via
+  # --import-realm; the client secret there is a fixed demo value, fine
+  # for a local workshop since it's never pushed to Konnect.
+  # ---------------------------------------------------------------------
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: keycloak
+    command: ["start-dev", "--import-realm"]
+    networks: [mcp-workshop]
+    ports:
+      - "8090:8080"
+    environment:
+      - KC_BOOTSTRAP_ADMIN_USERNAME=admin
+      - KC_BOOTSTRAP_ADMIN_PASSWORD=admin
+      - KC_HOSTNAME=http://keycloak:8080
+      - KC_HOSTNAME_STRICT=false
+      - KC_HTTP_ENABLED=true
+    volumes:
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+
+  # ---------------------------------------------------------------------
+  # Mock backend #5: a REST API protected by Keycloak (the INTERNAL IdP),
+  # not Kong Identity. Target of Flow 10's conversion-listener, reached
+  # only via Kong's request-callout AI Policy minting a Keycloak token —
+  # the MCP client calling Kong never sees this credential.
+  # ---------------------------------------------------------------------
+  secure-catalog-api:
+    build: ./backends/secure-catalog-api
+    container_name: secure-catalog-api
+    networks: [mcp-workshop]
+    depends_on:
+      - keycloak
+    ports:
+      - "4005:4005"
+    environment:
+      - PORT=4005
+      - AUTH_REQUIRED=true
+      - ISSUER_URL=http://keycloak:8080/realms/mcp-workshop
+      - EXPECTED_CLIENT_ID=ai-gateway-upstream-client
+
+  # ---------------------------------------------------------------------
+  # Kong AI Gateway Data Plane — self-managed, connects to the Konnect
+  # control plane over mTLS. All AI Gateway / AI MCP Server configuration
+  # lives in Konnect and is pushed down to this node; there is no local
+  # database (KONG_DATABASE=off).
+  #
+  # Requires .env (written by scripts/01-bootstrap-gateway.sh) with:
+  #   AIGW_CONTROL_PLANE, AIGW_TELEMETRY
+  # and certs/data-plane.crt + certs/data-plane.key
+  # (written by scripts/00-generate-certs.sh)
+  #
+  # Pinned to the latest stable release (2.2.0, as of 2026-09-30). As of
+  # AI Gateway 2.1+, Konnect requires the data plane's AI Gateway version
+  # to exactly match the control plane's version for config sync to
+  # succeed (full or incremental) — a data plane on an older/newer patch
+  # is rejected. If config stops syncing after a Konnect-side upgrade,
+  # bump this tag to match: https://developer.konghq.com/ai-gateway/changelog/
+  # ---------------------------------------------------------------------
+  kong-data-plane:
+    image: kong/kong-ai-gateway:2.2.0
+    container_name: kong-data-plane
+    networks: [mcp-workshop]
+    depends_on:
+      - catalog-api
+      - orders-api
+      - legacy-mcp-server
+      - secure-legacy-mcp-server
+      - secure-catalog-api
+    env_file:
+      - .env
+    environment:
+      - KONG_ROLE=data_plane
+      - KONG_DATABASE=off
+      - KONG_VITALS=off
+      - KONG_CLUSTER_MTLS=pki
+      - KONG_CLUSTER_CONTROL_PLANE=${AIGW_CONTROL_PLANE}:443
+      - KONG_CLUSTER_SERVER_NAME=${AIGW_CONTROL_PLANE}
+      - KONG_CLUSTER_TELEMETRY_ENDPOINT=${AIGW_TELEMETRY}:443
+      - KONG_CLUSTER_TELEMETRY_SERVER_NAME=${AIGW_TELEMETRY}
+      - KONG_CLUSTER_CERT=/etc/kong/certs/data-plane.crt
+      - KONG_CLUSTER_CERT_KEY=/etc/kong/certs/data-plane.key
+      - KONG_LUA_SSL_TRUSTED_CERTIFICATE=system
+      - KONG_KONNECT_MODE=on
+      # Workshop/demo only, NOT for production: the AI MCP Proxy plugin's
+      # OAuth2 client-credentials fetcher for config.server.tools_list_auth
+      # (Flow 8) calls resty.http with ssl_verify=false internally,
+      # regardless of the tools_list_auth.ssl_verify field in the MCP
+      # Server config. That collides with this node's default
+      # tls_certificate_verify=on, which hard-blocks any ssl_verify=false
+      # attempt ("detected attempt to disable certificate verification
+      # while global tls_certificate_verify option is enabled"), so the
+      # token fetch always fails and the upstream's tools never populate
+      # the aggregated catalog. Disabling the global guard here is the
+      # workaround until that plugin behavior changes.
+      - KONG_TLS_CERTIFICATE_VERIFY=off
+      # Workshop/demo only, NOT for production: Flow 9's request-callout AI
+      # Policy (kongctl/08-request-callout-upstream-auth.yaml) reads the
+      # Kong Identity client credentials from this container's own
+      # environment inside a `by_lua` snippet, via
+      # kong.vault.get("{vault://env/...}"). kong.vault.get is only
+      # exposed to by_lua code in Kong's "lax" untrusted_lua sandbox mode —
+      # the default "strict" mode omits the kong.vault.* group entirely,
+      # so the callout fails with "attempt to index field 'vault' (a nil
+      # value)" until this is set. See https://developer.konghq.com/gateway/sandboxing/
+      # for the full allow-list each mode grants. In a real deployment,
+      # scope this to specific trusted plugin authors, not every by_lua
+      # script on the node.
+      - KONG_UNTRUSTED_LUA=lax
+      # Read by Flow 10's request-callout AI Policy via kong.vault.get, same
+      # mechanism Flow 9 uses for Kong Identity credentials. The client
+      # secret here matches keycloak/realm-export.json's fixed demo value.
+      - KEYCLOAK_TOKEN_ENDPOINT=http://keycloak:8080/realms/mcp-workshop/protocol/openid-connect/token
+      - KEYCLOAK_CLIENT_ID=ai-gateway-upstream-client
+      - KEYCLOAK_CLIENT_SECRET=ai-gateway-upstream-demo-secret
+    volumes:
+      - ./certs:/etc/kong/certs:ro
+    ports:
+      - "8000:8000"   # HTTP proxy  — MCP + REST traffic enters here
+      - "8443:8443"   # HTTPS proxy

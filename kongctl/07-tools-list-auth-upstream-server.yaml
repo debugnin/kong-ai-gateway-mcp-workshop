@@ -1,0 +1,117 @@
+# Flow 8: `config.server.tools_list_auth` on an `upstream-server`.
+#
+# This is the aggregation-pool equivalent of Flow 7. secure-legacy-mcp-server
+# also requires a valid bearer token to answer `tools/list` — and an
+# `upstream-server` AI MCP Server fetches that tool list proactively (to
+# hand to a `listener`'s aggregated catalog), so IT needs the credential,
+# not the listener and not the end client.
+#
+# config.server.tools_list_auth is scoped narrowly: the credential is used
+# ONLY for the one-time (then cached, per tools_cache_ttl_seconds) tool-list
+# fetch. It is NOT used for the agent's actual tool-call requests — compare
+# to Flow 7's config.upstream.auth, which authenticates every tool CALL on
+# a passthrough-listener. The two settings exist because an upstream-server
+# never forwards tool calls itself (a `listener` does that, routing to the
+# correct backend) — only the one-time discovery call needs a credential
+# here.
+#
+# Apply with:
+#   source .env
+#   kongctl apply -f kongctl/07-tools-list-auth-upstream-server.yaml --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-8-tools-list-auth.sh
+
+ai_gateway_mcp_servers:
+  # --- upstream-server: the protected real MCP server ---------------------
+  - ref: secure-legacy-upstream
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: secure-legacy-upstream
+    display_name: "Secure legacy MCP server (upstream-server + tools_list_auth)"
+    type: upstream-server
+    enabled: true
+    policies: []
+    config:
+      url: http://secure-legacy-mcp-server:4004/mcp
+      tools_cache_ttl_seconds: 60
+      # upstream-server never accepts incoming MCP traffic itself (a
+      # listener polls it for tools/list and routes tool calls directly
+      # to config.url) but Konnect's schema still requires a config.route
+      # with at least one matcher set. This path is never actually hit.
+      route:
+        paths:
+          - /secure-all-tools/legacy-src-unused
+        strip_path: true
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+        tools_list_auth:
+          type: credentials
+          ssl_verify: true
+          token_endpoint: !env IDENTITY_TOKEN_ENDPOINT
+          client_id: !env IDENTITY_CLIENT_ID
+          # kongctl doesn't recognize this field as write-only in its schema
+          # metadata (unlike ai_gateway_consumer_credential.api_key), so
+          # !secret is rejected here — plain !env is required instead.
+          client_secret: !env IDENTITY_CLIENT_SECRET
+
+  # --- conversion-only: a plain, unauthenticated REST backend, so the ----
+  # --- aggregated catalog mixes an authenticated and unauthenticated -----
+  # --- source side by side, same as Flow 5 but with auth in the mix. -----
+  - ref: catalog-tools-3
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: catalog-tools-3
+    display_name: "Catalog tools v3 (conversion-only)"
+    type: conversion-only
+    enabled: true
+    policies: []
+    config:
+      url: http://catalog-api:4001
+      route:
+        paths:
+          - /secure-all-tools/catalog-src
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+    tools:
+      - name: list-products
+        description: List all products in the catalog, optionally filtered by category.
+        method: GET
+        path: /secure-all-tools/catalog-src/products
+        parameters:
+          - name: category
+            in: query
+            required: false
+            schema:
+              type: string
+
+  # --- listener: aggregates the authenticated upstream-server + the ------
+  # --- unauthenticated conversion-only backend into one MCP endpoint -----
+  - ref: secure-all-tools-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: secure-all-tools-mcp
+    display_name: "Secure all-tools (tools_list_auth demo)"
+    type: listener
+    enabled: true
+    policies: []
+    sources:
+      - secure-legacy-upstream
+      - catalog-tools-3
+    access:
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      route:
+        paths:
+          - /secure-all-tools
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000

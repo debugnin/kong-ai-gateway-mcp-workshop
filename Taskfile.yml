@@ -1,0 +1,451 @@
+version: "3"
+
+# Automates the Kong AI Gateway MCP Workshop end to end.
+#
+# Install Task:  https://taskfile.dev/installation/
+# Quick start:
+#   task setup          # certs + AI Gateway + data plane, from zero
+#   task flows           # apply + test Flows 1-6 (no Kong Identity needed)
+#   task identity:setup  # provision Kong Identity for Flows 7-8
+#   task flows:auth      # apply + test Flows 7-8
+#   task down            # tear everything down
+#
+# `task -l` lists every task with its description.
+# `.env` is loaded automatically (written by setup:gateway / identity:setup).
+
+dotenv: [".env"]
+
+vars:
+  KONGCTL: kongctl
+  COMPOSE: docker compose
+
+tasks:
+
+  default:
+    desc: List all available tasks
+    silent: true
+    cmds:
+      - task --list-all
+
+  # -------------------------------------------------------------------
+  # Preconditions
+  # -------------------------------------------------------------------
+  check:token:
+    internal: true
+    status:
+      - test -n "$KONNECT_TOKEN"
+    cmds:
+      - 'echo "KONNECT_TOKEN is not set. Run: export KONNECT_TOKEN=''YOUR_KONNECT_PAT''" && exit 1'
+
+  check:env-file:
+    internal: true
+    status:
+      - test -f .env
+    cmds:
+      - task: env:init
+
+  # -------------------------------------------------------------------
+  # Environment bootstrap
+  # -------------------------------------------------------------------
+  env:init:
+    desc: "Seed .env from .env.example (safe to re-run; won't overwrite an existing .env)"
+    status:
+      - test -f .env
+    cmds:
+      - cp .env.example .env
+      - echo "Wrote .env from .env.example. Run 'task setup' next."
+
+  certs:generate:
+    desc: "Generate the mTLS cert/key pair the local Data Plane uses to authenticate to Konnect"
+    deps: [env:init]
+    status:
+      - test -f certs/data-plane.crt
+      - test -f certs/data-plane.key
+    cmds:
+      - ./scripts/00-generate-certs.sh
+
+  gateway:bootstrap:
+    desc: "Create the AI Gateway + Data Plane certificate in Konnect via kongctl, write .env"
+    deps: [check:token, certs:generate]
+    # File-based check (not Task's cached dotenv) so this is skipped once
+    # already bootstrapped — it's pulled in transitively by every flow:N
+    # task via dataplane:up, and re-running it would otherwise overwrite
+    # .env from scratch on every single `task flow:N` invocation, wiping
+    # out the Kong Identity values identity:setup wrote for Flows 7-8.
+    status:
+      - 'grep -q "AI_GATEWAY_ID=." .env 2>/dev/null'
+    cmds:
+      - ./scripts/01-bootstrap-gateway.sh
+
+  backends:up:
+    desc: "Build and start the mock backends (catalog-api, orders-api, legacy-mcp-server, secure-legacy-mcp-server)"
+    deps: [check:env-file]
+    cmds:
+      - "{{.COMPOSE}} up -d --build catalog-api orders-api legacy-mcp-server secure-legacy-mcp-server"
+      - task: backends:status
+
+  backends:status:
+    desc: "Smoke-test the mock backends directly (bypassing Kong)"
+    cmds:
+      - 'echo "catalog-api:        $(curl -s -o /dev/null -w "%{http_code}" localhost:4001/products)"'
+      - 'echo "orders-api:         $(curl -s -o /dev/null -w "%{http_code}" localhost:4002/orders)"'
+      - 'echo "legacy-mcp-server:  $(curl -s -o /dev/null -w "%{http_code}" localhost:4003/healthz)"'
+      - 'echo "secure-legacy (401 expected, no token): $(curl -s -o /dev/null -w "%{http_code}" -X POST localhost:4004/mcp -H "Content-Type: application/json" -d "{}")"'
+
+  dataplane:up:
+    desc: "Start the full docker-compose stack, including the Kong Data Plane connected to Konnect"
+    deps: [gateway:bootstrap]
+    # Skip the rebuild + 8s node-registration wait once the stack is
+    # already running — every flow:N:apply task depends on this, so without
+    # a status check it would redundantly re-run on every single flow
+    # invocation within the same `task all`/`task flows` run.
+    status:
+      - '{{.COMPOSE}} ps --status running --services 2>/dev/null | grep -qx kong-data-plane'
+    cmds:
+      - ./scripts/02-up-dataplane.sh
+
+  dataplane:status:
+    desc: "List the Data Plane nodes registered with the AI Gateway"
+    deps: [check:token]
+    cmds:
+      - "{{.KONGCTL}} get ai-gateway nodes --gateway-name mcp-workshop --pat \"$KONNECT_TOKEN\""
+
+  setup:
+    desc: "Full environment bootstrap from zero: certs, AI Gateway, backends, Data Plane"
+    cmds:
+      - task: certs:generate
+      - task: gateway:bootstrap
+      - task: backends:up
+      - task: dataplane:up
+
+  # -------------------------------------------------------------------
+  # Flow 1 — conversion-listener
+  # -------------------------------------------------------------------
+  flow:1:apply:
+    desc: "Flow 1 — apply conversion-listener (catalog-api served directly as MCP tools)"
+    deps: [check:token, dataplane:up]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/01-conversion-listener.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:1:test:
+    desc: "Flow 1 — test conversion-listener"
+    cmds:
+      - ./scripts/test-flow-1-conversion-listener.sh
+
+  flow:1:
+    desc: "Flow 1 — apply + test (conversion-listener)"
+    cmds:
+      - task: flow:1:apply
+      - task: flow:1:test
+
+  # -------------------------------------------------------------------
+  # Flows 2+3 — conversion-only, aggregated by a listener
+  # -------------------------------------------------------------------
+  flow:3:apply:
+    desc: "Flows 2+3 — apply conversion-only x2 + aggregating listener"
+    deps: [check:token, dataplane:up]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/02-conversion-only-aggregated.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:3:test:
+    desc: "Flows 2+3 — test the aggregated /unified endpoint"
+    cmds:
+      - ./scripts/test-flow-3-aggregation.sh
+
+  flow:3:
+    desc: "Flows 2+3 — apply + test (conversion-only aggregation)"
+    cmds:
+      - task: flow:3:apply
+      - task: flow:3:test
+
+  # -------------------------------------------------------------------
+  # Flow 4 — passthrough-listener
+  # -------------------------------------------------------------------
+  flow:4:apply:
+    desc: "Flow 4 — apply passthrough-listener (fronts legacy-mcp-server)"
+    deps: [check:token, dataplane:up]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/03-passthrough-listener.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:4:test:
+    desc: "Flow 4 — test passthrough-listener"
+    cmds:
+      - ./scripts/test-flow-4-passthrough.sh
+
+  flow:4:
+    desc: "Flow 4 — apply + test (passthrough-listener)"
+    cmds:
+      - task: flow:4:apply
+      - task: flow:4:test
+
+  # -------------------------------------------------------------------
+  # Flow 5 — upstream-server aggregated by a listener
+  # -------------------------------------------------------------------
+  flow:5:apply:
+    desc: "Flow 5 — apply upstream-server + conversion-only aggregated by a listener"
+    deps: [check:token, dataplane:up]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/04-upstream-server-aggregation.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:5:test:
+    desc: "Flow 5 — test the /all-tools aggregated endpoint"
+    cmds:
+      - ./scripts/test-flow-5-upstream-aggregation.sh
+
+  flow:5:
+    desc: "Flow 5 — apply + test (upstream-server aggregation)"
+    cmds:
+      - task: flow:5:apply
+      - task: flow:5:test
+
+  # -------------------------------------------------------------------
+  # Flow 6 — ACLs (key-auth, AI Consumers / Consumer Groups, per-tool ACLs)
+  # -------------------------------------------------------------------
+  flow:6:apply:
+    desc: "Flow 6 — apply key-auth + AI Consumers/Groups + per-tool ACLs on orders-api"
+    deps: [check:token, dataplane:up]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/05-acl-tool-access.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:6:test:
+    desc: "Flow 6 — test ACLs as alice (admin), bob (support), carol (suspended)"
+    cmds:
+      - ./scripts/test-flow-6-acl.sh
+
+  flow:6:
+    desc: "Flow 6 — apply + test (ACLs)"
+    cmds:
+      - task: flow:6:apply
+      - task: flow:6:test
+
+  # -------------------------------------------------------------------
+  # Kong Identity (prerequisite for Flows 7-8)
+  # -------------------------------------------------------------------
+  identity:setup:
+    desc: "Provision a Kong Identity auth server + OAuth2 client (client_credentials grant), write .env"
+    deps: [check:token, dataplane:up]
+    # Reads .env from disk at check time (not Task's cached dotenv snapshot),
+    # so re-running this within the same `task all`/`flows:auth` invocation
+    # after 03-setup-kong-identity.sh has written .env correctly skips
+    # re-provisioning a duplicate Kong Identity auth server.
+    status:
+      - 'grep -q "IDENTITY_CLIENT_ID=." .env 2>/dev/null'
+    cmds:
+      - ./scripts/03-setup-kong-identity.sh
+      - "{{.COMPOSE}} up -d --build secure-legacy-mcp-server"
+
+  identity:sanity-check:
+    desc: "Verify the client credentials grant works directly against secure-legacy-mcp-server, bypassing Kong"
+    deps: [identity:setup]
+    cmds:
+      - ./scripts/sanity-check-client-credentials.sh
+
+  # -------------------------------------------------------------------
+  # Flow 7 — config.upstream.auth on a passthrough-listener
+  # -------------------------------------------------------------------
+  # NOT included in `flows:auth` / `all`: config.upstream.auth only
+  # supports AWS SigV4 today, not OAuth2 client credentials, so this flow
+  # cannot actually authenticate Kong to the upstream (see the header
+  # comment in kongctl/06-upstream-auth-passthrough.yaml). Kept runnable
+  # standalone as a documented reference for the current limitation.
+  flow:7:apply:
+    desc: "Flow 7 — apply passthrough-listener (NOT a working OAuth2 upstream-auth demo; see file header)"
+    deps: [check:token, dataplane:up, identity:setup]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/06-upstream-auth-passthrough.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:7:test:
+    desc: "Flow 7 — demonstrates the current config.upstream.auth OAuth2 limitation (expects 401s)"
+    cmds:
+      - ./scripts/test-flow-7-upstream-auth.sh
+
+  flow:7:
+    desc: "Flow 7 — apply + test (documents the config.upstream.auth OAuth2 limitation; not in flows:auth/all)"
+    cmds:
+      - task: flow:7:apply
+      - task: flow:7:test
+
+  # -------------------------------------------------------------------
+  # Flow 8 — config.server.tools_list_auth on an upstream-server
+  # -------------------------------------------------------------------
+  flow:8:apply:
+    desc: "Flow 8 — apply config.server.tools_list_auth (client credentials) on an upstream-server"
+    deps: [check:token, dataplane:up, identity:setup]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/07-tools-list-auth-upstream-server.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:8:test:
+    desc: "Flow 8 — test the aggregated endpoint pulling from an authenticated + unauthenticated source"
+    cmds:
+      - ./scripts/test-flow-8-tools-list-auth.sh
+
+  flow:8:
+    desc: "Flow 8 — apply + test (config.server.tools_list_auth)"
+    cmds:
+      - task: flow:8:apply
+      - task: flow:8:test
+
+  # -------------------------------------------------------------------
+  # Flow 9 — request-callout AI Policy (OAuth2 client credentials via
+  # Kong Identity), injected into every forwarded tools/call on a
+  # passthrough-listener. The working fix for the gap Flow 7's header
+  # comment documents.
+  # -------------------------------------------------------------------
+  flow:9:apply:
+    desc: "Flow 9 — apply request-callout AI Policy + passthrough-listener (working OAuth2 upstream-auth)"
+    deps: [check:token, dataplane:up, identity:setup]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/08-request-callout-upstream-auth.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:9:test:
+    desc: "Flow 9 — test the request-callout upstream-auth passthrough (expects success, unlike Flow 7)"
+    cmds:
+      - ./scripts/test-flow-9-request-callout-upstream-auth.sh
+
+  flow:9:
+    desc: "Flow 9 — apply + test (request-callout OAuth2 upstream auth)"
+    cmds:
+      - task: flow:9:apply
+      - task: flow:9:test
+
+  # -------------------------------------------------------------------
+  # Kong Identity (prerequisite for Flow 10's INBOUND side) + Keycloak
+  # (prerequisite for Flow 10's OUTBOUND side)
+  # -------------------------------------------------------------------
+  identity:setup:inbound:
+    desc: "Provision the SEPARATE Kong Identity auth server/client Flow 10's MCP clients authenticate with, write .env, bring up Keycloak + secure-catalog-api"
+    deps: [check:token, dataplane:up]
+    status:
+      - 'grep -q "INBOUND_CLIENT_ID=." .env 2>/dev/null'
+    cmds:
+      - ./scripts/04-setup-flow10-inbound-identity.sh
+      - "{{.COMPOSE}} up -d --build keycloak secure-catalog-api"
+
+  # -------------------------------------------------------------------
+  # Flow 10 — dual-IdP conversion-listener: Kong Identity (external IdP)
+  # authenticates the MCP client calling Kong; Keycloak (internal IdP)
+  # authenticates Kong calling secure-catalog-api, a plain REST backend.
+  # -------------------------------------------------------------------
+  flow:10:apply:
+    desc: "Flow 10 — apply dual-IdP conversion-listener (Kong Identity in / Keycloak out via request-callout)"
+    deps: [check:token, dataplane:up, identity:setup:inbound]
+    cmds:
+      - "{{.KONGCTL}} apply -f kongctl/09-dual-idp-conversion.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+
+  flow:10:test:
+    desc: "Flow 10 — test the dual-IdP conversion flow (expects success; two independent, non-interchangeable tokens)"
+    cmds:
+      - ./scripts/test-flow-10-dual-idp-conversion.sh
+
+  flow:10:
+    desc: "Flow 10 — apply + test (dual-IdP conversion-listener)"
+    cmds:
+      - task: flow:10:apply
+      - task: flow:10:test
+
+  # -------------------------------------------------------------------
+  # Convenience groups
+  # -------------------------------------------------------------------
+  flows:
+    desc: "Apply + test Flows 1-6 in order (no Kong Identity required)"
+    cmds:
+      - task: flow:1
+      - task: flow:3
+      - task: flow:4
+      - task: flow:5
+      - task: flow:6
+
+  flows:auth:
+    desc: "Provision Kong Identity (+ inbound auth server + Keycloak), then apply + test Flows 8-10 (the working OAuth2 M2M demos; Flow 7 is excluded, see its own task description)"
+    cmds:
+      - task: identity:setup
+      - task: identity:sanity-check
+      - task: flow:8
+      - task: flow:9
+      - task: flow:10
+
+  all:
+    desc: "Run the ENTIRE workshop from zero: setup, Flows 1-6, Kong Identity, Flows 8-10 (run 'task flow:7' separately if you want the documented upstream.auth limitation demo)"
+    cmds:
+      - task: setup
+      - task: flows
+      - task: flows:auth
+
+  # -------------------------------------------------------------------
+  # Teardown
+  # -------------------------------------------------------------------
+  down:backends:
+    desc: "Stop and remove all docker-compose containers/volumes"
+    cmds:
+      - "{{.COMPOSE}} down -v"
+
+  down:gateway:
+    desc: "Delete all AI Gateway resources created by kongctl, in reverse order"
+    deps: [check:token]
+    cmds:
+      - cmd: "{{.KONGCTL}} delete -f kongctl/09-dual-idp-conversion.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/08-request-callout-upstream-auth.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/07-tools-list-auth-upstream-server.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/06-upstream-auth-passthrough.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/05-acl-tool-access.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/04-upstream-server-aggregation.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/03-passthrough-listener.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/02-conversion-only-aggregated.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/01-conversion-listener.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+      - cmd: "{{.KONGCTL}} delete -f kongctl/00-ai-gateway.yaml --base-dir . --auto-approve --pat \"$KONNECT_TOKEN\""
+        ignore_error: true
+
+  down:identity:
+    desc: "Delete the Kong Identity auth server (not tracked by kongctl's namespace)"
+    deps: [check:token]
+    status:
+      - test -z "$IDENTITY_AUTH_SERVER_ID"
+    cmds:
+      # force=true: the auth server still has its OAuth2 client (created by
+      # scripts/03-setup-kong-identity.sh) attached, and the API 400s on a
+      # plain DELETE with "cannot delete auth server with associated
+      # resources: [clients]" otherwise.
+      - 'curl -X DELETE "https://us.api.konghq.com/v1/auth-servers/$IDENTITY_AUTH_SERVER_ID?force=true" -H "Authorization: Bearer $KONNECT_TOKEN"'
+
+  down:identity:inbound:
+    desc: "Delete Flow 10's SEPARATE inbound Kong Identity auth server"
+    deps: [check:token]
+    status:
+      - test -z "$INBOUND_AUTH_SERVER_ID"
+    cmds:
+      - 'curl -X DELETE "https://us.api.konghq.com/v1/auth-servers/$INBOUND_AUTH_SERVER_ID?force=true" -H "Authorization: Bearer $KONNECT_TOKEN"'
+
+  down:
+    desc: "Full teardown: docker-compose, every kongctl-managed resource, and both Kong Identity auth servers"
+    cmds:
+      - task: down:backends
+      - task: down:gateway
+      - task: down:identity
+      - task: down:identity:inbound
+
+  # -------------------------------------------------------------------
+  # Diagnostics
+  # -------------------------------------------------------------------
+  status:
+    desc: "Show container status, data plane registration, and .env contents (secrets redacted)"
+    cmds:
+      - echo "--- docker compose ps ---"
+      - "{{.COMPOSE}} ps"
+      - echo "--- data plane nodes ---"
+      - task: dataplane:status
+      - echo "--- .env (secrets redacted) ---"
+      - "grep -v -E 'SECRET|TOKEN' .env || true"
+
+  logs:dataplane:
+    desc: "Tail the Kong Data Plane container logs"
+    cmds:
+      - docker logs -f kong-data-plane

@@ -1,0 +1,160 @@
+# Flow 10: dual-IdP `conversion-listener` — an external IdP (Kong Identity)
+# authenticates the MCP CLIENT calling Kong, and a different, internal IdP
+# (Keycloak) authenticates KONG ITSELF when it calls the upstream REST API.
+# The upstream is a plain REST API, not an MCP server, so this flow uses
+# `conversion-listener` (REST -> MCP tool generation + serving), not
+# `passthrough-listener` like Flows 7/8/9.
+#
+# Two independent OAuth2 trust relationships, two different tokens, neither
+# one ever crossing to the other side:
+#
+#                    Kong Identity JWT                 Keycloak JWT
+#   MCP client  ───────────────────────▶  Kong  ───────────────────────▶  secure-catalog-api
+#  (external IdP: who is allowed to            (internal IdP: how Kong
+#   call this MCP endpoint at all)               authenticates itself to
+#                                                 a protected backend)
+#
+# INBOUND (external IdP, Kong Identity):
+#   An `openid-connect` AI Auth Strategy (`inbound-identity-oidc`) validates
+#   the bearer JWT an MCP client presents to Kong, against the SEPARATE
+#   "mcp-workshop-inbound" Kong Identity auth server provisioned by
+#   scripts/04-setup-flow10-inbound-identity.sh (not the same auth server /
+#   audience Flows 7-9 use for Kong's own outbound credential — see that
+#   script's header comment for why they're kept apart). Attached via
+#   `access.auth_strategies`, same mechanism Flow 6 uses for key-auth.
+#
+# OUTBOUND (internal IdP, Keycloak):
+#   `config.upstream.auth` isn't even an option here, let alone limited to
+#   AWS SigV4 the way it is on Flow 7's passthrough-listener: per Kong's
+#   docs, that field only applies to modes that "connect directly to an
+#   upstream service" in passthrough fashion, and the only mode listed is
+#   `passthrough-listener`. A `conversion-listener`, like this one, has no
+#   `config.upstream.auth` at all. So outbound auth reuses Flow 9's
+#   `request-callout` AI Policy mechanism, just pointed at Keycloak's token
+#   endpoint instead of Kong Identity's. That endpoint is a fixed local URL
+#   (not per-run provisioned like Kong Identity's issuer), so it's a literal
+#   in this YAML rather than an !env reference. Everything else about the callout — by_lua form-encoding,
+#   kong.vault.get against the Data Plane container's own env, 250s memory
+#   cache, Authorization header injection — is identical to Flow 9.
+#
+# Requires, in order:
+#   1. scripts/03-setup-kong-identity.sh  (if not already run for Flows 7-9)
+#   2. scripts/04-setup-flow10-inbound-identity.sh
+#   3. docker compose up -d --build keycloak secure-catalog-api
+#
+# Apply with:
+#   source .env
+#   kongctl apply -f kongctl/09-dual-idp-conversion.yaml --base-dir . --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-10-dual-idp-conversion.sh
+
+ai_gateway_auth_strategies:
+  - ref: inbound-identity-oidc
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: inbound-identity-oidc
+    display_name: "Inbound MCP client auth (Kong Identity OIDC)"
+    type: openid-connect
+    config:
+      issuer: !env INBOUND_ISSUER_URL
+      auth_methods:
+        - bearer
+      audience_required:
+        - !env INBOUND_AUDIENCE
+      cache_tokens_salt: flow10-inbound-oidc-cache
+
+ai_gateway_policies:
+  - ref: upstream-keycloak-callout
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: upstream-keycloak-callout
+    display_name: "Upstream OAuth2 via Request Callout (Keycloak)"
+    type: request-callout
+    enabled: true
+    global: false
+    config:
+      callouts:
+        - name: keycloak_token
+          request:
+            url: http://keycloak:8080/realms/mcp-workshop/protocol/openid-connect/token
+            method: POST
+            headers:
+              custom:
+                Content-Type: application/x-www-form-urlencoded
+            # Same reasoning as Flow 9: request.body.custom is JSON-only,
+            # OAuth2 token endpoints require form-urlencoded, so by_lua
+            # builds the body. Credentials read from the Data Plane
+            # container's own env via the `env` vault backend — never
+            # written into this YAML or synced to Konnect.
+            by_lua: >-
+              kong.ctx.shared.callouts["keycloak_token"].request.params.body
+              = ngx.encode_args({grant_type="client_credentials",
+              client_id=kong.vault.get("{vault://env/KEYCLOAK_CLIENT_ID}"),
+              client_secret=kong.vault.get("{vault://env/KEYCLOAK_CLIENT_SECRET}")})
+          response:
+            body:
+              store: true
+              decode: true
+      cache:
+        strategy: memory
+        # Keycloak's default access token lifetime is 300s; cache just
+        # under it, same margin Flow 9 uses for Kong Identity.
+        cache_ttl: 250
+      upstream:
+        body:
+          decode: false
+          forward: false
+        headers:
+          custom:
+            Authorization: "Bearer $(callouts.keycloak_token.response.body.access_token)"
+
+ai_gateway_mcp_servers:
+  - ref: secure-catalog-dual-idp-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: secure-catalog-dual-idp-mcp
+    display_name: "Secure catalog API (conversion, dual-IdP: Kong Identity in / Keycloak out)"
+    type: conversion-listener
+    enabled: true
+    policies:
+      - !ref upstream-keycloak-callout#name
+    access:
+      auth_strategies:
+        - !ref inbound-identity-oidc#name
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      url: http://secure-catalog-api:4005
+      route:
+        paths:
+          - /secure-catalog-dual-idp
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+    tools:
+      - name: list-products
+        description: List all products in the secure catalog, optionally filtered by category.
+        method: GET
+        path: /products
+        parameters:
+          - name: category
+            in: query
+            required: false
+            schema:
+              type: string
+            description: Filter by category, e.g. "software" or "tooling"
+
+      - name: get-product-by-id
+        description: Get a single product by its numeric ID from the secure catalog.
+        method: GET
+        path: /products/{id}
+        parameters:
+          - name: id
+            in: path
+            required: true
+            schema:
+              type: integer
+            description: The product ID

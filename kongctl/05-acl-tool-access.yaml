@@ -1,0 +1,170 @@
+# Flow 6: access control for MCP tools using AI Consumers, AI Consumer
+# Groups, and per-tool ACLs.
+#
+# - A key-auth AI Auth Strategy authenticates callers via the `apikey` header.
+# - Three AI Consumers (alice, bob, carol) each belong to a different
+#   AI Consumer Group (admin, support, suspended).
+# - `access.default_tool_acls` denies `suspended` from every tool by default.
+# - The destructive `cancel-order` tool overrides the default with its own
+#   `access.acls`, allowing only `admin`.
+#
+# Apply with:
+#   kongctl apply -f kongctl/05-acl-tool-access.yaml --auto-approve --pat "$KONNECT_TOKEN"
+#
+# API keys are the fixed values of ALICE_API_KEY / BOB_API_KEY /
+# CAROL_API_KEY in .env (see .env.example) — Consumer Credential api_key
+# fields are write-only, so there is nothing to fetch back after applying.
+#
+# Test:
+#   ./scripts/test-flow-6-acl.sh
+
+ai_gateway_auth_strategies:
+  - ref: workshop-key-auth
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: workshop-key-auth
+    display_name: "Workshop key-auth"
+    type: key-auth
+    config:
+      key_names:
+        - apikey
+      key_in_header: true
+      key_in_query: false
+
+# Consumer Credential `api_key` values are write-only secrets — Konnect
+# never returns them from `get`/`list`. The workshop sets known values via
+# !secret/!env from .env instead of trying to read generated keys back out.
+ai_gateway_consumers:
+  - ref: alice
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: alice
+    display_name: "Alice (admin)"
+    type: api-key
+    policies: []
+    credentials:
+      - ref: alice-key
+        name: alice-key
+        display_name: "Alice's API key"
+        type: api-key
+        ttl: 0
+        api_key: !secret { source: !env ALICE_API_KEY }
+  - ref: bob
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: bob
+    display_name: "Bob (support)"
+    type: api-key
+    policies: []
+    credentials:
+      - ref: bob-key
+        name: bob-key
+        display_name: "Bob's API key"
+        type: api-key
+        ttl: 0
+        api_key: !secret { source: !env BOB_API_KEY }
+  - ref: carol
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: carol
+    display_name: "Carol (suspended)"
+    type: api-key
+    policies: []
+    credentials:
+      - ref: carol-key
+        name: carol-key
+        display_name: "Carol's API key"
+        type: api-key
+        ttl: 0
+        api_key: !secret { source: !env CAROL_API_KEY }
+
+ai_gateway_consumer_groups:
+  - ref: admin
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: admin
+    display_name: "Admin"
+    policies: []
+    consumers:
+      - !ref alice#name
+  - ref: support
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: support
+    display_name: "Support"
+    policies: []
+    consumers:
+      - !ref bob#name
+  - ref: suspended
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: suspended
+    display_name: "Suspended"
+    policies: []
+    consumers:
+      - !ref carol#name
+
+ai_gateway_mcp_servers:
+  - ref: orders-acl-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: orders-acl-mcp
+    display_name: "Orders API (ACL demo)"
+    type: conversion-listener
+    enabled: true
+    policies: []
+    access:
+      auth_strategies:
+        - !ref workshop-key-auth#name
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        allow:
+          - admin
+          - support
+        deny:
+          - suspended
+    config:
+      url: http://orders-api:4002
+      route:
+        paths:
+          - /orders-acl
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+    tools:
+      - name: list-orders
+        description: List all orders, optionally filtered by status. Read-only.
+        method: GET
+        path: /orders
+        parameters:
+          - name: status
+            in: query
+            required: false
+            schema:
+              type: string
+              enum: [processing, shipped, cancelled]
+
+      - name: get-order-by-id
+        description: Get a single order by its ID. Read-only.
+        method: GET
+        path: /orders/{id}
+        parameters:
+          - name: id
+            in: path
+            required: true
+            schema:
+              type: string
+
+      - name: cancel-order
+        description: Cancel an order. Destructive — admin only.
+        method: POST
+        path: /orders/{id}/cancel
+        access:
+          acls:
+            allow:
+              - admin
+            deny:
+              - support
+              - suspended
+        parameters:
+          - name: id
+            in: path
+            required: true
+            schema:
+              type: string

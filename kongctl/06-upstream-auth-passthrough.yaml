@@ -1,0 +1,72 @@
+# Flow 7: `config.upstream.auth` on a `passthrough-listener` — CURRENTLY
+# NOT FUNCTIONAL for OAuth2 client credentials. Kept as a documented
+# reference; excluded from the automated `task flows:auth` / `task all`
+# run (see Taskfile.yml) so it doesn't block the rest of the workshop.
+#
+# The original intent: secure-legacy-mcp-server rejects every request
+# without a valid OAuth2 bearer token, and Kong — not the MCP client — is
+# the one making the forwarded tool-call request, so Kong would need to
+# authenticate to it on the client's behalf.
+#
+# PLATFORM LIMITATION (confirmed against kongctl 1.15.1 and 1.20.2, the
+# latest release as of this writing): `config.upstream.auth` only supports
+# `type: aws` (AWS IAM / SigV4) today. There is no `credentials` (OAuth2
+# client_credentials) or `jwt` member in the AIGatewayUpstreamConfigAuth
+# union — attempting to set client_id/client_secret/token_endpoint fails
+# with "unknown field" errors because the schema has nowhere to put them.
+# This is different from the AI MCP OAuth2 plugin (`ai-mcp-oauth2`), which
+# secures INBOUND client -> Kong access via token introspection — it does
+# not inject credentials on OUTBOUND Kong -> upstream calls either.
+#
+# If you need Kong to authenticate itself to a real upstream MCP server
+# with OAuth2 client credentials today, see Flow 8
+# (kongctl/07-tools-list-auth-upstream-server.yaml), which uses
+# `config.server.tools_list_auth` on an `upstream-server` type. Note that
+# only covers Kong's own `tools/list` discovery call to the upstream, not
+# the forwarded `tools/call` traffic a `passthrough-listener` makes — so
+# there is currently no fully-equivalent, generically-available mechanism
+# for OAuth2-authenticating a passthrough-listener's forwarded calls.
+#
+# This file applies secure-legacy-passthrough-mcp WITHOUT any upstream
+# auth, so it reaches secure-legacy-mcp-server exactly like Flow 4 reaches
+# legacy-mcp-server — demonstrating the mechanics of passthrough-listener,
+# while every tools/call against it returns the upstream's 401 (expected
+# and intentional; see scripts/test-flow-7-upstream-auth.sh).
+#
+# Apply with:
+#   source .env
+#   kongctl apply -f kongctl/06-upstream-auth-passthrough.yaml --base-dir . --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-7-upstream-auth.sh
+
+ai_gateway_mcp_servers:
+  - ref: secure-legacy-passthrough-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: secure-legacy-passthrough-mcp
+    display_name: "Secure legacy MCP server (passthrough, no upstream auth — see header comment)"
+    type: passthrough-listener
+    enabled: true
+    policies: []
+    access:
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      url: http://secure-legacy-mcp-server:4004/mcp
+      # strip_path: true so the /secure-legacy route prefix is removed
+      # before forwarding — otherwise Kong appends the full request path
+      # onto config.url's own /mcp path, producing /mcp/secure-legacy.
+      route:
+        paths:
+          - /secure-legacy
+        strip_path: true
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+      # No `upstream.auth` block: OAuth2 client credentials isn't a
+      # supported type here (see header comment). AWS SigV4 (type: aws)
+      # is the only upstream auth type this schema currently accepts.
