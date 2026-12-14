@@ -115,6 +115,13 @@ services:
   # only via Kong's request-callout AI Policy minting a Keycloak token —
   # the MCP client calling Kong never sees this credential.
   # ---------------------------------------------------------------------
+  customer-api:
+    build: ./backends/customer-api
+    container_name: customer-api
+    networks: [mcp-workshop]
+    environment:
+      - PORT=4005
+
   secure-catalog-api:
     build: ./backends/secure-catalog-api
     container_name: secure-catalog-api
@@ -140,7 +147,7 @@ services:
   # and certs/data-plane.crt + certs/data-plane.key
   # (written by scripts/00-generate-certs.sh)
   #
-  # Pinned to the latest stable release (2.2.0, as of 2026-09-30). As of
+  # Pinned to the latest stable release (2.3.3, as of 2026-12-14). As of
   # AI Gateway 2.1+, Konnect requires the data plane's AI Gateway version
   # to exactly match the control plane's version for config sync to
   # succeed (full or incremental) — a data plane on an older/newer patch
@@ -148,7 +155,7 @@ services:
   # bump this tag to match: https://developer.konghq.com/ai-gateway/changelog/
   # ---------------------------------------------------------------------
   kong-data-plane:
-    image: kong/kong-ai-gateway:2.2.0
+    image: kong/kong-ai-gateway:2.3.3
     container_name: kong-data-plane
     networks: [mcp-workshop]
     depends_on:
@@ -157,6 +164,7 @@ services:
       - legacy-mcp-server
       - secure-legacy-mcp-server
       - secure-catalog-api
+      - customer-api
     env_file:
       - .env
     environment:

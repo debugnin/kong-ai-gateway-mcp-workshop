@@ -1,0 +1,85 @@
+# Flow 11: shape a tool response with the `jq` AI Policy.
+#
+# customer-api returns a ~250-field customer record. The agent only needs a
+# customer type, derived from four fields (chargeType, networkType,
+# customerCategory, customerSubcategory). The jq policy runs on the raw
+# upstream JSON body (NOT the MCP envelope), so everything except
+# {"customerType": "<alias>"} is dropped before the gateway wraps the result
+# in MCP `content[].text` — the other fields never reach the agent or LLM.
+#
+# The alias table below is a PLACEHOLDER (only prepaid+CGO -> Gomo comes from
+# the customer's example). Replace the rules with the real table.
+#
+# Apply with:
+#   source .env
+#   kongctl apply -f kongctl/10-response-shaping-jq.yaml --base-dir . --auto-approve --pat "$KONNECT_TOKEN"
+#
+# Test:
+#   ./scripts/test-flow-11-jq-response-shaping.sh
+
+ai_gateway_policies:
+  - ref: customer-type-jq
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: customer-type-jq
+    display_name: "Customer type (jq response shaping)"
+    type: jq
+    enabled: true
+    global: false
+    config:
+      # 200 = a found customer; 404 = "customer not found" (mapped to the
+      # fallback alias below). Any other status is left untouched.
+      response_if_status_code: [200, 404]
+      response_if_media_type: ["application/json"]
+      response_jq_program_options:
+        compact_output: true
+      response_jq_program: >-
+        def norm: (. // "") | tostring | ascii_downcase;
+        def alias:
+          (.chargeType | norm) as $c | (.networkType | norm) as $n
+          | (.customerCategory | norm) as $cat | (.customerSubcategory | norm) as $sub
+          | if   $c == "prepaid"  and $n == "cgo" then "Gomo"
+            elif $c == "postpaid" and $n == "cgo" then "AIS-Postpaid"
+            elif $c == "prepaid"  and $cat == "business" then "AIS-Biz-Prepaid"
+            elif $c == "postpaid" and $cat == "business" and $sub == "enterprise" then "AIS-Enterprise"
+            elif $c == "postpaid" and $cat == "business" then "AIS-Biz"
+            else "unknown" end;
+        if (type == "object") and has("chargeType") then {customerType: alias}
+        else {customerType: "non-ais"} end
+
+ai_gateway_mcp_servers:
+  - ref: customer-mcp
+    ai_gateway: !lookup { id: !env AI_GATEWAY_ID }
+    name: customer-mcp
+    display_name: "Customer type (jq-shaped REST response)"
+    type: conversion-listener
+    enabled: true
+    policies:
+      - !ref customer-type-jq#name
+    access:
+      acl_attribute_type: consumer
+      acls:
+        allow: []
+      default_tool_acls:
+        deny: []
+    config:
+      url: http://customer-api:4005
+      route:
+        paths:
+          - /customer
+        strip_path: false
+      logging:
+        payloads: false
+      server:
+        timeout: 60000
+    tools:
+      - name: get-customer-type
+        description: Return the customer type alias for an MSISDN.
+        method: GET
+        path: /customers/{msisdn}
+        parameters:
+          - name: msisdn
+            in: path
+            required: true
+            schema:
+              type: string
+            description: The customer's MSISDN
